@@ -20,11 +20,11 @@ defmodule Shortener.MixProject do
 
   defp deps do
     [
-      {:plug, "~> 1.16"},
-      {:bandit, "~> 1.5"},
-      {:ecto_sql, "~> 3.12"},
-      {:ecto_sqlite3, "~> 0.17"},
-      {:finch, "~> 0.18"}
+      {:plug, ">= 1.20.4 and < 2.0.0"},
+      {:bandit, "~> 1.14"},
+      {:ecto_sql, "~> 3.14"},
+      {:ecto_sqlite3, "~> 0.27.0"},
+      {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false}
     ]
   end
 end

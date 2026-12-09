@@ -1,43 +1,39 @@
 defmodule Shortener.Store do
-  use Agent
+  @moduledoc """
+  Persistence for short links. The table is created by the migration in
+  `priv/repo/migrations/`; there is no in-memory cache, SQLite is the single
+  source of truth.
+  """
 
   alias Shortener.Repo
 
-  def start_link(_opts), do: Agent.start_link(fn -> %{} end, name: __MODULE__)
+  @max_attempts 10
 
-  def setup do
-    path = Application.app_dir(:shortener, "priv/repo/migrations")
+  @doc "Stores `url` under a fresh random code and returns the code."
+  def put(url), do: put(url, @max_attempts)
 
-    if File.dir?(path) do
-      Ecto.Migrator.run(Shortener.Repo, path, :up, all: true)
-    else
-      Repo.query!("CREATE TABLE IF NOT EXISTS links (code TEXT PRIMARY KEY, url TEXT NOT NULL)")
+  defp put(_url, 0), do: raise("could not generate a unique code")
+
+  defp put(url, attempts_left) do
+    code = generate_code()
+
+    # The insert itself is the uniqueness check, so concurrent requests can
+    # never overwrite each other or crash on a duplicate key.
+    case Repo.query!(
+           "INSERT INTO links (code, url) VALUES (?1, ?2) ON CONFLICT(code) DO NOTHING RETURNING code",
+           [code, url]
+         ) do
+      %{rows: [[^code]]} -> code
+      %{rows: []} -> put(url, attempts_left - 1)
     end
   end
 
-  def put(url) do
-    code = generate_unique_code()
-    Repo.query!("INSERT INTO links (code, url) VALUES (?1, ?2)", [code, url])
-    Agent.update(__MODULE__, &Map.put(&1, code, url))
-    code
-  end
-
+  @doc "Returns the URL for `code`, or `nil` if unknown. Database errors raise."
   def get(code) do
-    case Repo.query("SELECT url FROM links WHERE code = ?1", [code]) do
-      {:ok, %{rows: [[url]]}} -> url
-      {:ok, _} -> nil
-      {:error, _} -> nil
-      _ -> Agent.get(__MODULE__, &Map.get(&1, code))
+    case Repo.query!("SELECT url FROM links WHERE code = ?1", [code]) do
+      %{rows: [[url]]} -> url
+      %{rows: []} -> nil
     end
-  end
-
-  def healthy?, do: match?({:ok, _}, Repo.query("SELECT 1"))
-
-  defp generate_unique_code do
-    Stream.repeatedly(&generate_code/0)
-    |> Enum.find_value(fn code ->
-      if is_nil(get(code)), do: code
-    end)
   end
 
   defp generate_code do

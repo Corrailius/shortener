@@ -4,16 +4,22 @@ defmodule Shortener.Router do
 
   @max_url_bytes 2048
 
+  # Default policy for every response: nothing may load or run.
+  @strict_csp "default-src 'none'; frame-ancestors 'none'"
+  # The HTML page needs its inline <style> and a same-origin form post.
+  @page_csp "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; " <>
+              "base-uri 'none'; frame-ancestors 'none'"
+
   plug(Plug.Logger)
   plug(:security_headers)
+  plug(Plug.Head)
   plug(:match)
+  plug(:rate_limit)
   plug(Plug.Parsers, parsers: [:urlencoded], length: 8_192)
   plug(:dispatch)
 
   get "/" do
-    conn
-    |> put_resp_content_type("text/html")
-    |> send_resp(200, home_page())
+    send_page(conn, 200, [])
   end
 
   post "/" do
@@ -24,17 +30,13 @@ defmodule Shortener.Router do
       short_url = build_short_url(conn, code)
 
       if browser_request?(conn) do
-        conn
-        |> put_resp_content_type("text/html")
-        |> send_resp(201, home_page(short_url: short_url, value: url))
+        send_page(conn, 201, short_url: short_url, value: url)
       else
         send_resp(conn, 201, "#{short_url}\n")
       end
     else
       if browser_request?(conn) do
-        conn
-        |> put_resp_content_type("text/html")
-        |> send_resp(400, home_page(error: "provide a valid http(s) url", value: url))
+        send_page(conn, 400, error: "provide a valid http(s) url", value: url)
       else
         send_resp(conn, 400, "provide a valid http(s) url\n")
       end
@@ -46,14 +48,6 @@ defmodule Shortener.Router do
       url when is_binary(url) -> conn |> put_resp_header("location", url) |> send_resp(302, "")
       _ -> send_resp(conn, 404, "not found\n")
     end
-  end
-
-  get "/forward/:code" do
-    handle_forward(conn, code)
-  end
-
-  get "/f/:code" do
-    handle_forward(conn, code)
   end
 
   match _ do
@@ -72,74 +66,69 @@ defmodule Shortener.Router do
     |> put_resp_header("x-content-type-options", "nosniff")
     |> put_resp_header("x-frame-options", "DENY")
     |> put_resp_header("referrer-policy", "no-referrer")
-    |> put_resp_header("content-security-policy", "default-src 'none'; frame-ancestors 'none'")
+    |> put_resp_header("content-security-policy", @strict_csp)
     |> put_resp_header("permissions-policy", "geolocation=(), camera=(), microphone=()")
     |> put_resp_header("cache-control", "no-store")
+  end
+
+  defp rate_limit(%Plug.Conn{method: "POST"} = conn, _opts) do
+    key = conn.remote_ip |> :inet.ntoa() |> to_string()
+
+    case Shortener.RateLimiter.hit(key) do
+      :ok ->
+        conn
+
+      {:error, retry_after} ->
+        conn
+        |> put_resp_header("retry-after", Integer.to_string(retry_after))
+        |> send_resp(429, "too many requests\n")
+        |> halt()
+    end
+  end
+
+  defp rate_limit(conn, _opts), do: conn
+
+  defp send_page(conn, status, opts) do
+    conn
+    |> put_resp_content_type("text/html")
+    |> put_resp_header("content-security-policy", @page_csp)
+    |> send_resp(status, home_page(opts))
   end
 
   defp browser_request?(conn) do
     conn
     |> get_req_header("accept")
     |> List.first("")
-    |> Kernel.to_string()
     |> String.contains?("text/html")
   end
 
+  # BASE_URL (config :shortener, :base_url) wins; otherwise the URL is derived
+  # from the request, leaving out the port when it is the scheme's default.
   defp build_short_url(conn, code) do
-    "#{conn.scheme}://#{conn.host}:#{conn.port}/#{code}"
+    base = Application.get_env(:shortener, :base_url) || request_base_url(conn)
+    String.trim_trailing(base, "/") <> "/" <> code
   end
 
-  defp handle_forward(conn, code) do
-    case valid_code?(code) && Shortener.Store.get(code) do
-      url when is_binary(url) ->
-        case fetch_forward(url) do
-          {:ok, {status, headers, body}} ->
-            conn
-            |> apply_forward_headers(headers)
-            |> send_resp(status, body)
+  defp request_base_url(%Plug.Conn{scheme: scheme, host: host, port: port}) do
+    host =
+      if String.contains?(host, ":") and not String.starts_with?(host, "["),
+        do: "[#{host}]",
+        else: host
 
-          {:error, _reason} ->
-            send_resp(conn, 502, "forward failed\n")
-        end
-
-      _ ->
-        send_resp(conn, 404, "not found\n")
-    end
+    if port == URI.default_port(Atom.to_string(scheme)),
+      do: "#{scheme}://#{host}",
+      else: "#{scheme}://#{host}:#{port}"
   end
 
-  defp fetch_forward(url) do
-    case Finch.request(Finch.build(:get, url), Shortener.Finch) do
-      {:ok, %Finch.Response{status: status, headers: headers, body: body}} ->
-        {:ok, {status, headers, body}}
-
-      {:error, _} = error ->
-        error
-    end
-  end
-
-  defp apply_forward_headers(conn, headers) do
-    Enum.reduce(headers, conn, fn
-      {name, value}, acc ->
-        header_name = to_string(name)
-
-        if String.downcase(header_name) in [
-             "content-length",
-             "transfer-encoding",
-             "connection",
-             "keep-alive",
-             "proxy-connection"
-           ] do
-          acc
-        else
-          put_resp_header(acc, header_name, to_string(value))
-        end
-    end)
-  end
-
-  defp home_page(opts \\ []) do
+  defp home_page(opts) do
     short_url = Keyword.get(opts, :short_url)
     error = Keyword.get(opts, :error)
-    value = Keyword.get(opts, :value, "")
+
+    value =
+      case Keyword.get(opts, :value) do
+        v when is_binary(v) -> v
+        _ -> ""
+      end
 
     short_block =
       if short_url do
